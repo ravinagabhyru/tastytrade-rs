@@ -303,6 +303,8 @@ impl AccountStreamer {
                 action_receiver.clone(),
                 action_sender.clone(),
                 shutdown.clone(),
+                state.clone(),
+                reconnect_attempt > 0,
             )
             .await
             {
@@ -414,6 +416,8 @@ impl AccountStreamer {
         action_receiver: flume::Receiver<HandlerAction>,
         action_sender: flume::Sender<HandlerAction>,
         shutdown: Arc<AtomicBool>,
+        state: Arc<Mutex<StreamerState>>,
+        is_reconnect: bool,
     ) -> Result<String> {
         let url = if is_demo {
             url::Url::parse(WEBSOCKET_DEMO_URL).expect("Static WebSocket URL should be valid")
@@ -591,6 +595,44 @@ impl AccountStreamer {
                 }
             }
         });
+
+        // Replay the `connect` handshake on every *reconnect*. The caller issues
+        // its `subscribe_*` calls only once, on the initial connection; nothing
+        // re-sent them when the socket dropped, so a reconnected session was never
+        // authenticated for account streaming and the server closed it right after
+        // the first heartbeat — an endless zombie-reconnect loop. On the initial
+        // connection (`is_reconnect == false`) the caller drives the handshake, so
+        // we skip here to avoid duplicate `connect`s.
+        if is_reconnect {
+            let resubscribe_accounts = {
+                let s = state.lock().await;
+                s.subscribed_accounts.clone()
+            };
+            if !resubscribe_accounts.is_empty() {
+                info!(
+                    "AccountStreamer: Re-subscribing to {} account(s) after reconnect",
+                    resubscribe_accounts.len()
+                );
+                for (idx, account) in resubscribe_accounts.iter().enumerate() {
+                    let value: Box<dyn erased_serde::Serialize + Send + Sync> =
+                        Box::new(vec![account.clone()]);
+                    if action_sender
+                        .send_async(HandlerAction {
+                            action: SubRequestAction::Connect,
+                            value: Some(value),
+                            request_id: (idx as u64) + 1,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        warn!(
+                            "AccountStreamer: failed to enqueue re-subscribe action; write task unavailable"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
 
         // Wait for disconnect signal
         let reason = disconnect_receiver
