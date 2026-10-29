@@ -18,6 +18,9 @@ pub struct FullPosition {
     pub account_number: AccountNumber,
     pub symbol: Symbol,
     pub instrument_type: InstrumentType,
+    /// dxfeed streamer symbol (e.g. `.IWM261204C283`), when the API sends it.
+    #[serde(default)]
+    pub streamer_symbol: Option<String>,
     pub underlying_symbol: Symbol,
     #[serde(with = "rust_decimal::serde::arbitrary_precision")]
     pub quantity: Decimal,
@@ -54,6 +57,9 @@ pub struct BriefPosition {
     pub account_number: AccountNumber,
     pub symbol: Symbol,
     pub instrument_type: InstrumentType,
+    /// dxfeed streamer symbol (e.g. `.IWM261204C283`), when the API sends it.
+    #[serde(default)]
+    pub streamer_symbol: Option<String>,
     pub underlying_symbol: Symbol,
     #[serde(with = "rust_decimal::serde::arbitrary_precision")]
     pub quantity: Decimal,
@@ -183,6 +189,42 @@ mod tests {
         assert_eq!(position.realized_today_date, "2023-01-01");
         assert_eq!(position.created_at, "2023-01-01T10:00:00Z");
         assert_eq!(position.updated_at, "2023-01-01T16:00:00Z");
+    }
+
+    #[test]
+    fn test_full_position_streamer_symbol() {
+        let mut json = json!({
+            "account-number": "ACC123",
+            "symbol": "IWM   261204C00283000",
+            "instrument-type": "Equity Option",
+            "streamer-symbol": ".IWM261204C283",
+            "underlying-symbol": "IWM",
+            "quantity": "1",
+            "quantity-direction": "Short",
+            "close-price": "7.66",
+            "average-open-price": "7.66",
+            "average-yearly-market-close-price": "7.66",
+            "average-daily-market-close-price": "7.66",
+            "multiplier": 100.0,
+            "cost-effect": "Debit",
+            "is-suppressed": false,
+            "is-frozen": false,
+            "restricted-quantity": "0",
+            "realized-day-gain": "0.0",
+            "realized-day-gain-effect": "None",
+            "realized-day-gain-date": "2026-10-29",
+            "realized-today": "0.0",
+            "realized-today-effect": "None",
+            "realized-today-date": "2026-10-29",
+            "created-at": "2026-10-01T10:00:00Z",
+            "updated-at": "2026-10-29T16:00:00Z"
+        });
+        let position: FullPosition = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(position.streamer_symbol.as_deref(), Some(".IWM261204C283"));
+
+        json.as_object_mut().unwrap().remove("streamer-symbol");
+        let position: FullPosition = serde_json::from_value(json).unwrap();
+        assert_eq!(position.streamer_symbol, None);
     }
 
     #[test]
