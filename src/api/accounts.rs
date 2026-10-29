@@ -34,6 +34,12 @@ impl TastyTrade {
         }
         Ok(None)
     }
+
+    /// Build an account handle from details the caller already holds (e.g. a
+    /// cached `accounts()` result), without fetching `/customers/me/accounts`.
+    pub fn account_from_inner(&self, inner: AccountInner) -> Account<'_> {
+        Account { inner, tasty: self }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Clone)]
@@ -46,7 +52,7 @@ impl<T: AsRef<str>> From<T> for AccountNumber {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct AccountDetails {
     pub account_number: AccountNumber,
@@ -63,7 +69,7 @@ pub struct AccountDetails {
     pub funding_date: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct AccountInner {
     pub account: AccountDetails,
@@ -78,6 +84,11 @@ pub struct Account<'t> {
 impl<'t> Account<'t> {
     pub fn number(&self) -> AccountNumber {
         self.inner.account.account_number.clone()
+    }
+
+    /// The account details this handle was built from.
+    pub fn inner(&self) -> &AccountInner {
+        &self.inner
     }
 
     pub async fn balance(&self) -> Result<Balance> {
@@ -459,6 +470,28 @@ mod tests {
         assert_eq!(account_inner.account.nickname, "Test Account");
         assert!(!account_inner.account.day_trader_status);
         assert_eq!(account_inner.authority_level, "Owner");
+    }
+
+    #[test]
+    fn test_account_inner_clone_for_cache() {
+        let json = json!({
+            "account": {
+                "account-number": "5WY00001",
+                "opened-at": "2023-01-01T00:00:00Z",
+                "nickname": "Cached",
+                "account-type-name": "Individual",
+                "day-trader-status": false,
+                "is-firm-error": false,
+                "is-firm-proprietary": false,
+                "margin-or-cash": "Margin",
+                "is-foreign": false
+            },
+            "authority-level": "owner"
+        });
+        let inner: AccountInner = serde_json::from_value(json).unwrap();
+        let cached = inner.clone();
+        assert_eq!(cached.account.account_number.0, "5WY00001");
+        assert_eq!(cached.account.nickname, "Cached");
     }
 
     #[test]
