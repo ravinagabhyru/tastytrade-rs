@@ -5,9 +5,10 @@ use dxlink_rs::feed::{Feed, FeedContract};
 use dxlink_rs::websocket_client::{DxLinkWebSocketClient, DxLinkWebSocketClientConfig};
 use dxlink_rs::FeedDataFormat;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, watch, Mutex};
 use tracing::{debug, error, info, warn};
 
 use super::error::QuoteStreamingError;
@@ -30,9 +31,88 @@ pub struct DxLinkQuoteStreamer {
     client: Arc<Mutex<DxLinkWebSocketClient>>,
     /// Map of channel ID to receiver for data events
     receivers: HashMap<u64, broadcast::Receiver<DxLinkFeedEvent>>,
+    /// Latched to `true` once the connection is lost after it was ready (see [`LinkWatch`])
+    lost: watch::Receiver<bool>,
+}
+
+/// Watches the dxLink client's connection and auth state for a lost connection.
+///
+/// `dxlink-rs` does not reconnect a session on its own: once a session that was
+/// connected and authorized drops (socket closed, token expired), the client stays
+/// `NotConnected` / `Unauthorized` while the feed's broadcast sender stays alive,
+/// so a receiver would wait forever. The watch is armed once the streamer is
+/// ready; any later move away from `Connected` or `Authorized` latches `lost`.
+/// It never clears: a lost streamer must be replaced with a new one.
+struct LinkWatch {
+    armed: Arc<AtomicBool>,
+    lost: watch::Receiver<bool>,
+}
+
+impl LinkWatch {
+    /// Registers the connection and auth state listeners on `client`.
+    async fn install(client: &DxLinkWebSocketClient) -> Self {
+        let armed = Arc::new(AtomicBool::new(false));
+        let (lost_tx, lost) = watch::channel(false);
+        let lost_tx = Arc::new(lost_tx);
+
+        let (conn_armed, conn_tx) = (armed.clone(), lost_tx.clone());
+        client
+            .add_connection_state_listener(Box::new(move |new_state, _old_state| {
+                if conn_armed.load(Ordering::SeqCst)
+                    && *new_state != DxLinkConnectionState::Connected
+                    && !*conn_tx.borrow()
+                {
+                    warn!("dxLink connection lost: connection state is {:?}", new_state);
+                    conn_tx.send_replace(true);
+                }
+            }))
+            .await;
+
+        let (auth_armed, auth_tx) = (armed.clone(), lost_tx);
+        client
+            .add_auth_state_listener(Box::new(move |new_state, _old_state| {
+                if auth_armed.load(Ordering::SeqCst)
+                    && *new_state != DxLinkAuthState::Authorized
+                    && !*auth_tx.borrow()
+                {
+                    warn!("dxLink connection lost: auth state is {:?}", new_state);
+                    auth_tx.send_replace(true);
+                }
+            }))
+            .await;
+
+        Self { armed, lost }
+    }
+
+    /// Starts treating any move away from connected + authorized as a lost connection.
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Resolves once `lost` is latched; never resolves if its sender is gone.
+async fn wait_until_lost(lost: &mut watch::Receiver<bool>) {
+    if lost.wait_for(|lost| *lost).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn connection_lost_error() -> TastyError {
+    TastyError::from(QuoteStreamingError::Connection(
+        "dxLink connection lost (disconnected or unauthorized); create a new streamer".to_string(),
+    ))
 }
 
 impl DxLinkQuoteStreamer {
+    /// Whether the dxLink connection was lost after the streamer became ready.
+    ///
+    /// Once true it stays true: `dxlink-rs` does not restore the session, so the
+    /// caller must create a new streamer (and re-subscribe). While lost,
+    /// [`Self::receive_event`] and [`Self::receive_event_from_channel`] return an error.
+    pub fn is_connection_lost(&self) -> bool {
+        *self.lost.borrow()
+    }
+
     /// Creates a new feed channel with the specified contract type
     ///
     /// # Arguments
@@ -376,11 +456,18 @@ impl DxLinkQuoteStreamer {
     ///
     /// # Returns
     /// * `Result<Option<StreamerEvent>>` - Ok(Some(event)) if an event was received,
-    ///   Ok(None) if the event was ignored, Err if an error occurred
+    ///   Ok(None) if the event was ignored, Err if an error occurred (including a
+    ///   lost connection, see [`Self::is_connection_lost`])
     pub async fn receive_event_from_channel(
         &mut self,
         channel_id: u64,
     ) -> Result<Option<StreamerEvent>> {
+        let mut lost = self.lost.clone();
+        if *lost.borrow() {
+            error!("dxLink connection lost; cannot receive on channel {}", channel_id);
+            return Err(connection_lost_error());
+        }
+
         let receiver = self
             .receivers
             .get_mut(&channel_id)
@@ -394,7 +481,14 @@ impl DxLinkQuoteStreamer {
             })?;
 
         loop {
-            match receiver.recv().await {
+            let received = tokio::select! {
+                received = receiver.recv() => received,
+                () = wait_until_lost(&mut lost) => {
+                    error!("dxLink connection lost while receiving on channel {}", channel_id);
+                    return Err(connection_lost_error());
+                }
+            };
+            match received {
                 Ok(feed_event) => {
                     // Process the event based on its type
                     match &feed_event {
@@ -621,6 +715,7 @@ impl TastyTrade {
                 }))
                 .await;
         }
+        let link_watch = LinkWatch::install(&*client_arc_mutex.lock().await).await;
 
         // Set auth token and connect
         info!("Setting auth token");
@@ -728,12 +823,121 @@ impl TastyTrade {
 
         info!("DxLink client connected and authorized.");
 
+        // From here on, any move away from connected + authorized means the session is gone.
+        link_watch.arm();
+
         // Return new streamer with empty channel collections
         info!("Creating DxLink quote streamer instance");
         Ok(DxLinkQuoteStreamer {
             feeds: HashMap::new(),
             client: client_arc_mutex,
             receivers: HashMap::new(),
+            lost: link_watch.lost,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Yields until the client's spawned listener tasks have run.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    async fn armed_watch() -> (DxLinkWebSocketClient, LinkWatch) {
+        let client = DxLinkWebSocketClient::new(DxLinkWebSocketClientConfig::default());
+        let watch = LinkWatch::install(&client).await;
+        client.set_connection_state(DxLinkConnectionState::Connected);
+        client.set_auth_state(DxLinkAuthState::Authorized);
+        settle().await;
+        watch.arm();
+        (client, watch)
+    }
+
+    fn streamer_with(lost: watch::Receiver<bool>) -> (DxLinkQuoteStreamer, broadcast::Sender<DxLinkFeedEvent>) {
+        let (tx, rx) = broadcast::channel(16);
+        let client = DxLinkWebSocketClient::new(DxLinkWebSocketClientConfig::default());
+        let streamer = DxLinkQuoteStreamer {
+            feeds: HashMap::new(),
+            client: Arc::new(Mutex::new(client)),
+            receivers: HashMap::from([(1, rx)]),
+            lost,
+        };
+        (streamer, tx)
+    }
+
+    #[tokio::test]
+    async fn not_connected_after_ready_latches_lost() {
+        let (client, watch) = armed_watch().await;
+        assert!(!*watch.lost.borrow());
+
+        client.set_connection_state(DxLinkConnectionState::NotConnected);
+        settle().await;
+        assert!(*watch.lost.borrow());
+
+        // The latch never clears, even if the client reports connected again.
+        client.set_connection_state(DxLinkConnectionState::Connected);
+        settle().await;
+        assert!(*watch.lost.borrow());
+    }
+
+    #[tokio::test]
+    async fn unauthorized_after_ready_latches_lost() {
+        let (client, watch) = armed_watch().await;
+        client.set_auth_state(DxLinkAuthState::Unauthorized);
+        settle().await;
+        assert!(*watch.lost.borrow());
+    }
+
+    #[tokio::test]
+    async fn state_changes_before_arming_do_not_latch() {
+        let client = DxLinkWebSocketClient::new(DxLinkWebSocketClientConfig::default());
+        let watch = LinkWatch::install(&client).await;
+        client.set_connection_state(DxLinkConnectionState::Connecting);
+        client.set_auth_state(DxLinkAuthState::Authorizing);
+        settle().await;
+        assert!(!*watch.lost.borrow());
+    }
+
+    #[tokio::test]
+    async fn receive_event_errors_when_connection_is_lost_while_waiting() {
+        let (lost_tx, lost_rx) = watch::channel(false);
+        let (mut streamer, _feed_tx) = streamer_with(lost_rx);
+        assert!(!streamer.is_connection_lost());
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            lost_tx.send_replace(true);
+            // Keep the sender alive, as the client's listeners do.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        // The feed sender stays alive, so without the latch this would block forever.
+        let result = tokio::time::timeout(Duration::from_secs(2), streamer.receive_event())
+            .await
+            .expect("receive_event must return once the connection is lost");
+        assert!(result.is_err());
+        assert!(streamer.is_connection_lost());
+    }
+
+    #[tokio::test]
+    async fn receive_event_errors_immediately_when_already_lost() {
+        let (_lost_tx, lost_rx) = watch::channel(true);
+        let (mut streamer, _feed_tx) = streamer_with(lost_rx);
+        let result = tokio::time::timeout(Duration::from_millis(100), streamer.receive_event())
+            .await
+            .expect("receive_event must not block when the connection is already lost");
+        let err = result.expect_err("lost connection must be an error");
+        assert!(format!("{err:?}").contains("connection lost"), "unexpected error: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn receive_event_keeps_waiting_while_connected() {
+        let (_lost_tx, lost_rx) = watch::channel(false);
+        let (mut streamer, _feed_tx) = streamer_with(lost_rx);
+        let waited = tokio::time::timeout(Duration::from_millis(100), streamer.receive_event()).await;
+        assert!(waited.is_err(), "a quiet but healthy stream must keep waiting");
     }
 }
