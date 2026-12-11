@@ -83,6 +83,9 @@ pub enum TastyError {
     TransactionQuery(#[from] crate::api::transaction::TransactionQueryError),
     #[error("Unexpected response (status {status}): {body}")]
     UnexpectedResponse { status: u16, body: String },
+    /// An API error from a POST or DELETE, with its HTTP status.
+    #[error("Tastyworks API error (status {status}): {error}")]
+    ApiStatus { status: u16, error: ApiError },
     #[error("Stream disconnected")]
     StreamDisconnected,
     #[error("Stream connection closed")]

@@ -12,5 +12,5 @@ pub use api::base::Result;
 pub use api::market_data::{MarketDataItem, MarketDataParam, MarketDataRequest};
 pub use api::oauth2::{OAuth2ClientBuilder, OAuth2Config, OAuth2Token};
 pub use api::quote_streaming::{/*DxLinkQuoteStreamer,*/ QuoteData, StreamerEvent};
-pub use client::TastyTrade;
+pub use client::{ClientOptions, TastyTrade};
 // pub use dxfeed;

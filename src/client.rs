@@ -2,6 +2,7 @@ use reqwest::header;
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderValue;
 use reqwest::ClientBuilder;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -21,10 +22,48 @@ use url::Url;
 pub const BASE_URL: &str = "https://api.tastyworks.com";
 pub const BASE_DEMO_URL: &str = "https://api.cert.tastyworks.com";
 
+/// Optional settings for a [`TastyTrade`] client. The default changes nothing:
+/// the production or cert host chosen by `demo`, and no timeouts.
+#[derive(Debug, Clone, Default)]
+pub struct ClientOptions {
+    /// Replaces the REST host (including `/oauth/token`), e.g. a local test
+    /// server. No trailing slash. Streaming hosts are not affected.
+    pub base_url: Option<String>,
+    /// Time allowed to connect, for every request.
+    pub connect_timeout: Option<Duration>,
+    /// Total time allowed for a request (connect, send, read the response).
+    pub request_timeout: Option<Duration>,
+    /// Total time allowed for a POST or DELETE; replaces `request_timeout`
+    /// for those requests.
+    pub write_timeout: Option<Duration>,
+}
+
+impl ClientOptions {
+    fn base(&self, demo: bool) -> String {
+        match &self.base_url {
+            Some(url) => url.clone(),
+            None if demo => BASE_DEMO_URL.to_string(),
+            None => BASE_URL.to_string(),
+        }
+    }
+
+    fn http_client(&self, headers: HeaderMap) -> Result<reqwest::Client> {
+        let mut builder = ClientBuilder::new().default_headers(headers);
+        if let Some(timeout) = self.connect_timeout {
+            builder = builder.connect_timeout(timeout);
+        }
+        if let Some(timeout) = self.request_timeout {
+            builder = builder.timeout(timeout);
+        }
+        Ok(builder.build()?)
+    }
+}
+
 pub struct TastyTrade {
     pub(crate) client: reqwest::Client,
     pub(crate) auth_state: RwLock<AuthState>,
-    base_url: &'static str,
+    base_url: String,
+    options: ClientOptions,
     pub(crate) demo: bool,
     refresh_lock: Mutex<()>,
 }
@@ -58,19 +97,40 @@ impl TastyTrade {
         refresh_token: &str,
         demo: bool,
     ) -> Result<Self> {
-        let base = if demo { BASE_DEMO_URL } else { BASE_URL };
-        let token = Self::do_refresh_token(&config, refresh_token, base).await?;
-        Self::create_client(config, token, demo)
+        Self::from_refresh_token_with_options(config, refresh_token, demo, ClientOptions::default())
+            .await
+    }
+
+    /// [`Self::from_refresh_token`] with [`ClientOptions`].
+    pub async fn from_refresh_token_with_options(
+        config: OAuth2Config,
+        refresh_token: &str,
+        demo: bool,
+        options: ClientOptions,
+    ) -> Result<Self> {
+        let token =
+            Self::do_refresh_token(&config, refresh_token, &options.base(demo), &options).await?;
+        Self::create_client(config, token, demo, options)
     }
 
     /// Create a client from a saved token (auto-refreshes if expired)
     ///
     /// Use this to restore a session from a previously saved OAuth2Token.
     pub async fn from_token(config: OAuth2Config, token: OAuth2Token, demo: bool) -> Result<Self> {
+        Self::from_token_with_options(config, token, demo, ClientOptions::default()).await
+    }
+
+    /// [`Self::from_token`] with [`ClientOptions`].
+    pub async fn from_token_with_options(
+        config: OAuth2Config,
+        token: OAuth2Token,
+        demo: bool,
+        options: ClientOptions,
+    ) -> Result<Self> {
         if token.is_expired() {
-            Self::from_refresh_token(config, &token.refresh_token, demo).await
+            Self::from_refresh_token_with_options(config, &token.refresh_token, demo, options).await
         } else {
-            Self::create_client(config, token, demo)
+            Self::create_client(config, token, demo, options)
         }
     }
 
@@ -78,9 +138,10 @@ impl TastyTrade {
     ///
     /// Use this after the user completes the browser-based authorization flow.
     pub async fn from_auth_code(config: OAuth2Config, code: &str, demo: bool) -> Result<Self> {
-        let base = if demo { BASE_DEMO_URL } else { BASE_URL };
-        let token = Self::exchange_code_for_token(&config, code, base).await?;
-        Self::create_client(config, token, demo)
+        let options = ClientOptions::default();
+        let token =
+            Self::exchange_code_for_token(&config, code, &options.base(demo), &options).await?;
+        Self::create_client(config, token, demo, options)
     }
 
     /// Build the authorization URL for browser-based code flow
@@ -126,11 +187,16 @@ impl TastyTrade {
         }
     }
 
-    fn create_client(config: OAuth2Config, token: OAuth2Token, demo: bool) -> Result<Self> {
+    fn create_client(
+        config: OAuth2Config,
+        token: OAuth2Token,
+        demo: bool,
+        options: ClientOptions,
+    ) -> Result<Self> {
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(header::USER_AGENT, HeaderValue::from_static("tastytrade-rs"));
-        let client = ClientBuilder::new().default_headers(headers).build()?;
+        let client = options.http_client(headers)?;
 
         let expires_at = token.expires_at();
         Ok(Self {
@@ -141,7 +207,8 @@ impl TastyTrade {
                 expires_at: Some(expires_at),
                 config,
             }),
-            base_url: if demo { BASE_DEMO_URL } else { BASE_URL },
+            base_url: options.base(demo),
+            options,
             demo,
             refresh_lock: Mutex::new(()),
         })
@@ -151,8 +218,9 @@ impl TastyTrade {
         config: &OAuth2Config,
         refresh_token: &str,
         base_url: &str,
+        options: &ClientOptions,
     ) -> Result<OAuth2Token> {
-        let client = reqwest::Client::new();
+        let client = options.http_client(HeaderMap::new())?;
         let body = OAuth2AuthRequest {
             grant_type: "refresh_token".to_string(),
             code: None,
@@ -190,8 +258,9 @@ impl TastyTrade {
         config: &OAuth2Config,
         code: &str,
         base_url: &str,
+        options: &ClientOptions,
     ) -> Result<OAuth2Token> {
-        let client = reqwest::Client::new();
+        let client = options.http_client(HeaderMap::new())?;
         let body = OAuth2AuthRequest {
             grant_type: "authorization_code".to_string(),
             code: Some(code.to_string()),
@@ -249,9 +318,10 @@ impl TastyTrade {
         };
 
         if let Some((config, Some(refresh_token))) = maybe_refresh {
-            let base = if self.demo { BASE_DEMO_URL } else { BASE_URL };
             tracing::info!("Refreshing access token");
-            let new_token = Self::do_refresh_token(&config, &refresh_token, base).await?;
+            let new_token =
+                Self::do_refresh_token(&config, &refresh_token, &self.base_url, &self.options)
+                    .await?;
             let expires_at = new_token.expires_at();
             let mut guard = self.auth_state.write().await;
             guard.access_token = new_token.access_token;
@@ -340,23 +410,8 @@ impl TastyTrade {
     {
         self.ensure_valid_token().await?;
         let url = format!("{}{}", self.base_url, url.as_ref());
-        let mut req = self.client.post(url).body(serde_json::to_string(&payload).unwrap());
-        let auth_header = { self.auth_state.read().await.auth_header() };
-        req = req.header(header::AUTHORIZATION, auth_header);
-
-        let result = req
-            .send()
-            .await?
-            //.inspect_json::<TastyApiResponse<R>, TastyError>(move |text| {
-            //    println!("{text}");
-            //})
-            .json::<TastyApiResponse<R>>()
-            .await?;
-
-        match result {
-            TastyApiResponse::Success(s) => Ok(s.data),
-            TastyApiResponse::Error { error } => Err(error.into()),
-        }
+        let req = self.client.post(url).body(serde_json::to_string(&payload).unwrap());
+        self.send_write(req).await
     }
 
     pub async fn delete<R, U>(&self, url: U) -> Result<R>
@@ -366,22 +421,40 @@ impl TastyTrade {
     {
         self.ensure_valid_token().await?;
         let url = format!("{}{}", self.base_url, url.as_ref());
-        let mut req = self.client.delete(url);
+        let req = self.client.delete(url);
+        self.send_write(req).await
+    }
+
+    /// Send a POST or DELETE once (never retried) and keep the HTTP status in
+    /// every error, so a caller can tell what happened to the request:
+    ///
+    /// - [`TastyError::Reqwest`]: no complete response. `is_connect()` means
+    ///   nothing was sent; anything else (including `is_timeout()`) may have
+    ///   reached the server.
+    /// - [`TastyError::ApiStatus`]: the server answered with its error body.
+    /// - [`TastyError::UnexpectedResponse`]: the body could not be decoded. With
+    ///   a 2xx status the request most likely took effect.
+    async fn send_write<R: DeserializeOwned>(&self, mut req: reqwest::RequestBuilder) -> Result<R> {
         let auth_header = { self.auth_state.read().await.auth_header() };
         req = req.header(header::AUTHORIZATION, auth_header);
+        if let Some(timeout) = self.options.write_timeout {
+            req = req.timeout(timeout);
+        }
 
-        let result = req
-            .send()
-            .await?
-            // .inspect_json::<TastyApiResponse<R>, TastyError>(move |text| {
-            //     println!("{text}");
-            // })
-            .json::<TastyApiResponse<R>>()
-            .await?;
+        let response = req.send().await?;
+        let status = response.status();
+        let text = response.text().await?;
 
-        match result {
-            TastyApiResponse::Success(s) => Ok(s.data),
-            TastyApiResponse::Error { error } => Err(error.into()),
+        match serde_json::from_str::<TastyApiResponse<R>>(&text) {
+            Ok(TastyApiResponse::Success(s)) if status.is_success() => Ok(s.data),
+            Ok(TastyApiResponse::Error { error }) => Err(TastyError::ApiStatus {
+                status: status.as_u16(),
+                error,
+            }),
+            _ => Err(TastyError::UnexpectedResponse {
+                status: status.as_u16(),
+                body: text,
+            }),
         }
     }
 }
