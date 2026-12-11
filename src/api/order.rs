@@ -224,7 +224,10 @@ pub struct OrderLeg {
 #[serde(rename_all = "kebab-case")]
 pub struct OrderPlacedResult {
     pub order: LiveOrderRecord,
+    #[serde(default, deserialize_with = "notices")]
     pub warnings: Vec<Warning>,
+    #[serde(default, deserialize_with = "notices")]
+    pub errors: Vec<Warning>,
     pub buying_power_effect: BuyingPowerEffect,
     pub fee_calculation: FeeCalculation,
 }
@@ -233,7 +236,11 @@ pub struct OrderPlacedResult {
 #[serde(rename_all = "kebab-case")]
 pub struct DryRunResult {
     pub order: DryRunRecord,
+    #[serde(default, deserialize_with = "notices")]
     pub warnings: Vec<Warning>,
+    /// Reasons the broker would reject this order if it were placed.
+    #[serde(default, deserialize_with = "notices")]
+    pub errors: Vec<Warning>,
     pub buying_power_effect: BuyingPowerEffect,
     pub fee_calculation: FeeCalculation,
 }
@@ -281,9 +288,34 @@ pub struct FeeCalculation {
     pub total_fees_effect: PriceEffect,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Warning {}
+/// A broker warning or error attached to a dry run or a placed order.
+///
+/// Decoding never fails, so an unexpected shape cannot make an accepted order
+/// look undecodable: an object gives its `code` and `message` when they are
+/// strings, a bare string becomes the message, and `raw` keeps what was sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Warning {
+    pub code: Option<String>,
+    pub message: Option<String>,
+    pub raw: serde_json::Value,
+}
+
+impl<'de> Deserialize<'de> for Warning {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        let text = |key: &str| raw.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        Ok(Warning {
+            code: text("code"),
+            message: text("message").or_else(|| raw.as_str().map(str::to_string)),
+            raw,
+        })
+    }
+}
+
+/// A missing or null list is empty.
+fn notices<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Warning>, D::Error> {
+    Ok(Option::<Vec<Warning>>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[cfg(test)]
 mod tests {
@@ -291,6 +323,68 @@ mod tests {
     use rust_decimal::Decimal;
     use serde_json::json;
     use std::str::FromStr;
+
+    fn dry_run_json(extra: serde_json::Value) -> serde_json::Value {
+        let mut value = json!({
+            "order": {
+                "account-number": "5WT00001", "time-in-force": "Day", "order-type": "Limit",
+                "size": 1, "underlying-symbol": "AAPL", "price": "1.20", "price-effect": "Debit",
+                "status": "Received", "cancellable": true, "editable": true, "edited": false,
+                "legs": [{"instrument-type": "Equity Option", "symbol": "AAPL  270115C00200000",
+                          "quantity": 1, "action": "Buy to Open"}]
+            },
+            "buying-power-effect": {
+                "change-in-margin-requirement": "120.0", "change-in-margin-requirement-effect": "Debit",
+                "change-in-buying-power": "121.14", "change-in-buying-power-effect": "Debit",
+                "current-buying-power": "1000.0", "current-buying-power-effect": "Credit",
+                "impact": "121.14", "effect": "Debit"
+            },
+            "fee-calculation": {"total-fees": "1.14", "total-fees-effect": "Debit"}
+        });
+        for (key, v) in extra.as_object().unwrap() {
+            value[key] = v.clone();
+        }
+        value
+    }
+
+    #[test]
+    fn dry_run_keeps_warning_and_error_text() {
+        let result: DryRunResult = serde_json::from_value(dry_run_json(json!({
+            "warnings": [{"code": "tif_next_valid_sesssion", "message": "Your order will begin working during next valid session."}],
+            "errors": [{"code": "margin_check_failed", "message": "Account does not have enough buying power."}]
+        })))
+        .unwrap();
+
+        assert_eq!(result.warnings.len(), 1);
+        assert_eq!(result.warnings[0].code.as_deref(), Some("tif_next_valid_sesssion"));
+        assert_eq!(
+            result.errors[0].message.as_deref(),
+            Some("Account does not have enough buying power.")
+        );
+    }
+
+    #[test]
+    fn dry_run_without_warnings_or_errors_is_empty() {
+        let missing: DryRunResult = serde_json::from_value(dry_run_json(json!({}))).unwrap();
+        assert!(missing.warnings.is_empty() && missing.errors.is_empty());
+
+        let null: DryRunResult =
+            serde_json::from_value(dry_run_json(json!({"warnings": null, "errors": null}))).unwrap();
+        assert!(null.warnings.is_empty() && null.errors.is_empty());
+    }
+
+    #[test]
+    fn warning_of_an_unexpected_shape_still_decodes() {
+        let result: DryRunResult = serde_json::from_value(dry_run_json(json!({
+            "warnings": ["plain text", {"message": 7, "other": true}, 3]
+        })))
+        .unwrap();
+
+        assert_eq!(result.warnings[0].message.as_deref(), Some("plain text"));
+        assert_eq!(result.warnings[1].message, None);
+        assert_eq!(result.warnings[1].raw, json!({"message": 7, "other": true}));
+        assert_eq!(result.warnings[2].raw, json!(3));
+    }
 
     #[test]
     fn test_symbol_from_str() {
