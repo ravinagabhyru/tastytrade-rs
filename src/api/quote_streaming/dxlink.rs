@@ -1,10 +1,11 @@
 use dxlink_rs::core::auth::DxLinkAuthState;
 use dxlink_rs::core::client::DxLinkConnectionState;
 use dxlink_rs::feed::events::FeedEvent as DxLinkFeedEvent;
-use dxlink_rs::feed::{Feed, FeedContract};
+use dxlink_rs::feed::{Feed, FeedAcceptConfig, FeedContract, FeedOptions};
 use dxlink_rs::websocket_client::{DxLinkWebSocketClient, DxLinkWebSocketClientConfig};
+use dxlink_rs::core::channel::DxLinkChannelState;
 use dxlink_rs::FeedDataFormat;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +13,9 @@ use tokio::sync::{broadcast, watch, Mutex};
 use tracing::{debug, error, info, warn};
 
 use super::error::QuoteStreamingError;
-use super::types::{GreeksData, QuoteData, SummaryData, StreamerEvent, StreamerEventData};
+use super::types::{
+    CandleData, GreeksData, QuoteData, StreamerEvent, StreamerEventData, SummaryData,
+};
 use crate::api::base::TastyError;
 use crate::api::quote_streaming::ApiQuoteTokensData;
 use crate::Result;
@@ -129,9 +132,10 @@ impl DxLinkQuoteStreamer {
         debug!("Creating new feed channel");
 
         // Create feed options for subscription batching
-        let options = Some(dxlink_rs::feed::FeedOptions {
+        let options = Some(FeedOptions {
             batch_subscriptions_time: 100, // milliseconds
             max_send_subscription_chunk_size: 100,
+            ..FeedOptions::default()
         });
 
         match Feed::new(self.client.clone(), contract, options, data_format).await {
@@ -652,6 +656,228 @@ impl DxLinkQuoteStreamer {
     }
 }
 
+/// dxFeed event flag: the event removes the bar at its time.
+const FLAG_REMOVE_EVENT: u64 = 0x02;
+/// dxFeed event flags that mark the last event of a snapshot (SNAPSHOT_END, SNAPSHOT_SNIP).
+const FLAGS_SNAPSHOT_DONE: u64 = 0x08 | 0x10;
+/// A dxLink candle snapshot holds at most 8,000 bars; the data channel must hold them all.
+const CANDLE_DATA_CHANNEL_CAPACITY: usize = 16_384;
+/// How long to keep reading after the snapshot-end event. dxlink-rs forwards each
+/// FEED_DATA message from its own task, so the message carrying the end marker can
+/// overtake earlier ones.
+const CANDLE_SNAPSHOT_GRACE: Duration = Duration::from_millis(300);
+/// Fields requested for Candle events (the server's default set has no eventFlags).
+const CANDLE_FIELDS: [&str; 9] = [
+    "eventType",
+    "eventSymbol",
+    "eventFlags",
+    "time",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+];
+
+/// A dxLink channel for candle history, separate from the quote channels.
+///
+/// It shares the streamer's connection but not its channel maps, so
+/// [`DxLinkQuoteStreamer::receive_event`] never sees candle events and a candle
+/// fetch never waits on the quote loop. One fetch at a time per channel.
+pub struct CandleChannel {
+    feed: Feed,
+    receiver: broadcast::Receiver<DxLinkFeedEvent>,
+    lost: watch::Receiver<bool>,
+}
+
+impl CandleChannel {
+    /// Fetches the candle snapshot of `symbol` (e.g. `SPY{=5m}`) from `from_time_ms`
+    /// (epoch milliseconds) to now: subscribes, collects until the snapshot ends,
+    /// unsubscribes. Bars come back sorted by time, one per time, with removed bars
+    /// dropped. Bars the feed has no trade for keep a `NaN` close.
+    ///
+    /// dxLink returns at most the 8,000 newest bars; an older `from_time_ms` is clipped.
+    /// A symbol the feed does not know sends nothing, so it ends in the timeout error.
+    pub async fn fetch_snapshot(
+        &mut self,
+        symbol: &str,
+        from_time_ms: u64,
+        timeout: Duration,
+    ) -> Result<Vec<CandleData>> {
+        // Drop what a previous fetch left behind (live updates sent before its unsubscribe landed).
+        while !matches!(
+            self.receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed)
+        ) {}
+
+        let subscription = serde_json::json!({
+            "type": "Candle",
+            "symbol": symbol,
+            "fromTime": from_time_ms,
+        });
+        debug!("Subscribing to candle snapshot {} from {}", symbol, from_time_ms);
+        self.feed
+            .add_subscriptions(vec![subscription])
+            .await
+            .map_err(|e| -> TastyError {
+                error!("Failed to subscribe to candles for {}: {}", symbol, e);
+                QuoteStreamingError::Subscription(format!("dxLink subscription error: {}", e))
+                    .into()
+            })?;
+
+        let collected =
+            collect_candle_snapshot(&mut self.receiver, &mut self.lost, symbol, timeout).await;
+
+        let unsubscribe = serde_json::json!({ "type": "Candle", "symbol": symbol });
+        if let Err(e) = self.feed.remove_subscriptions(vec![unsubscribe]).await {
+            warn!("Failed to unsubscribe from candles for {}: {}", symbol, e);
+        }
+
+        match &collected {
+            Ok(bars) => info!("Candle snapshot for {}: {} bars", symbol, bars.len()),
+            Err(e) => error!("Candle snapshot for {} failed: {}", symbol, e),
+        }
+        collected
+    }
+
+    /// Closes the channel.
+    pub async fn close(mut self) {
+        self.feed.close().await;
+    }
+}
+
+/// Reads Candle events for `symbol` until the snapshot-end flag, then for a short
+/// grace period; returns the bars sorted by time.
+async fn collect_candle_snapshot(
+    receiver: &mut broadcast::Receiver<DxLinkFeedEvent>,
+    lost: &mut watch::Receiver<bool>,
+    symbol: &str,
+    timeout: Duration,
+) -> Result<Vec<CandleData>> {
+    let mut bars: BTreeMap<u64, CandleData> = BTreeMap::new();
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    let mut done = false;
+
+    loop {
+        let received = tokio::select! {
+            received = receiver.recv() => received,
+            () = wait_until_lost(lost) => return Err(connection_lost_error()),
+            () = tokio::time::sleep_until(deadline) => {
+                if done {
+                    return Ok(bars.into_values().collect());
+                }
+                return Err(TastyError::from(QuoteStreamingError::Event(format!(
+                    "Timed out after {:?} waiting for the candle snapshot of {} ({} bars received)",
+                    timeout,
+                    symbol,
+                    bars.len()
+                ))));
+            }
+        };
+        let candle = match received {
+            Ok(DxLinkFeedEvent::Candle(candle)) if candle.event_symbol == symbol => candle,
+            Ok(_) => continue,
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                return Err(TastyError::from(QuoteStreamingError::Event(format!(
+                    "Candle snapshot of {} is incomplete: receiver lagged, {} events skipped",
+                    symbol, skipped
+                ))));
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                return Err(TastyError::from(QuoteStreamingError::Event(format!(
+                    "Candle channel closed while reading the snapshot of {}",
+                    symbol
+                ))));
+            }
+        };
+
+        let flags = candle.event_flags.unwrap_or(0);
+        if let Some(time) = candle.time {
+            if flags & FLAG_REMOVE_EVENT != 0 {
+                bars.remove(&time);
+            } else {
+                let value = |v: &Option<dxlink_rs::feed::JSONDouble>| {
+                    v.as_ref().map_or(f64::NAN, |jd| jd.to_f64())
+                };
+                bars.insert(
+                    time,
+                    CandleData {
+                        symbol: candle.event_symbol.clone(),
+                        time,
+                        open: value(&candle.open),
+                        high: value(&candle.high),
+                        low: value(&candle.low),
+                        close: value(&candle.close),
+                        volume: value(&candle.volume),
+                    },
+                );
+            }
+        }
+        if !done && flags & FLAGS_SNAPSHOT_DONE != 0 {
+            done = true;
+            deadline = tokio::time::Instant::now() + CANDLE_SNAPSHOT_GRACE;
+        }
+    }
+}
+
+impl DxLinkQuoteStreamer {
+    /// Opens a [`CandleChannel`] on this streamer's connection.
+    pub async fn open_candle_channel(&self) -> Result<CandleChannel> {
+        if self.is_connection_lost() {
+            error!("dxLink connection lost; cannot open a candle channel");
+            return Err(connection_lost_error());
+        }
+        let options = FeedOptions {
+            data_channel_capacity: CANDLE_DATA_CHANNEL_CAPACITY,
+            ..FeedOptions::default()
+        };
+        let feed = Feed::new(
+            self.client.clone(),
+            FeedContract::Auto,
+            Some(options),
+            Some(FeedDataFormat::Full),
+        )
+        .await
+        .map_err(|e| -> TastyError {
+            error!("Failed to create candle feed: {}", e);
+            QuoteStreamingError::Streamer(format!("Failed to create candle feed: {}", e)).into()
+        })?;
+
+        // The field list is only sent once the channel is open.
+        let opened = tokio::time::timeout(Duration::from_secs(10), async {
+            while feed.state() != DxLinkChannelState::Opened {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if opened.is_err() {
+            error!("Timeout waiting for the candle channel to open");
+            return Err(TastyError::from(QuoteStreamingError::Streamer(
+                "Timeout waiting for the candle channel to open".to_string(),
+            )));
+        }
+        let fields = CANDLE_FIELDS.iter().map(|f| f.to_string()).collect();
+        feed.configure(FeedAcceptConfig {
+            accept_aggregation_period: None,
+            accept_data_format: Some(FeedDataFormat::Full),
+            accept_event_fields: Some(HashMap::from([("Candle".to_string(), fields)])),
+        })
+        .await
+        .map_err(|e| -> TastyError {
+            error!("Failed to configure candle feed: {}", e);
+            QuoteStreamingError::Streamer(format!("Failed to configure candle feed: {}", e)).into()
+        })?;
+
+        let receiver = feed.subscribe_to_data_events();
+        debug!("Candle channel opened");
+        Ok(CandleChannel {
+            feed,
+            receiver,
+            lost: self.lost.clone(),
+        })
+    }
+}
+
 impl TastyTrade {
     /// Creates a new DxLink quote streamer with multi-channel support
     ///
@@ -854,6 +1080,88 @@ mod tests {
         settle().await;
         watch.arm();
         (client, watch)
+    }
+
+    fn candle(symbol: &str, time: u64, close: f64, flags: u64) -> DxLinkFeedEvent {
+        serde_json::from_value(serde_json::json!({
+            "eventType": "Candle",
+            "eventSymbol": symbol,
+            "eventFlags": flags,
+            "time": time,
+            "open": close,
+            "high": close,
+            "low": close,
+            "close": close,
+            "volume": 10.0,
+        }))
+        .expect("candle event")
+    }
+
+    fn never_lost() -> (watch::Sender<bool>, watch::Receiver<bool>) {
+        watch::channel(false)
+    }
+
+    #[tokio::test]
+    async fn candle_snapshot_is_sorted_deduplicated_and_ends_on_the_flag() {
+        let (tx, mut rx) = broadcast::channel(64);
+        let (_lost_tx, mut lost) = never_lost();
+        // Newest first, as dxLink sends it; another symbol, a removed bar and a
+        // late update of the newest bar are mixed in.
+        tx.send(candle("SPY{=d}", 300, 3.0, 0x04)).unwrap();
+        tx.send(candle("QQQ{=d}", 300, 9.0, 0)).unwrap();
+        tx.send(candle("SPY{=d}", 200, 2.0, 0)).unwrap();
+        tx.send(candle("SPY{=d}", 100, 1.0, 0)).unwrap();
+        tx.send(candle("SPY{=d}", 200, 0.0, 0x02)).unwrap();
+        tx.send(candle("SPY{=d}", 50, f64::NAN, 0x08 | 0x02)).unwrap();
+        tx.send(candle("SPY{=d}", 300, 3.5, 0)).unwrap();
+
+        let bars = collect_candle_snapshot(&mut rx, &mut lost, "SPY{=d}", Duration::from_secs(5))
+            .await
+            .expect("snapshot");
+
+        let seen: Vec<(u64, f64)> = bars.iter().map(|b| (b.time, b.close)).collect();
+        assert_eq!(seen, vec![(100, 1.0), (300, 3.5)]);
+    }
+
+    #[tokio::test]
+    async fn candle_snapshot_without_an_end_flag_times_out() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let (_lost_tx, mut lost) = never_lost();
+        tx.send(candle("SPY{=d}", 100, 1.0, 0)).unwrap();
+
+        let result =
+            collect_candle_snapshot(&mut rx, &mut lost, "SPY{=d}", Duration::from_millis(50)).await;
+
+        let message = format!("{:?}", result.expect_err("timeout"));
+        assert!(message.contains("Timed out"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn candle_snapshot_fails_when_the_receiver_lagged() {
+        let (tx, mut rx) = broadcast::channel(2);
+        let (_lost_tx, mut lost) = never_lost();
+        for time in 0..5 {
+            tx.send(candle("SPY{=d}", time, 1.0, 0)).unwrap();
+        }
+
+        let result =
+            collect_candle_snapshot(&mut rx, &mut lost, "SPY{=d}", Duration::from_secs(5)).await;
+
+        let message = format!("{:?}", result.expect_err("lagged"));
+        assert!(message.contains("lagged"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn candle_snapshot_fails_when_the_connection_is_lost() {
+        let (_tx, mut rx) = broadcast::channel::<DxLinkFeedEvent>(2);
+        let (lost_tx, mut lost) = never_lost();
+        lost_tx.send_replace(true);
+
+        let result =
+            collect_candle_snapshot(&mut rx, &mut lost, "SPY{=d}", Duration::from_secs(5)).await;
+
+        let message = format!("{:?}", result.expect_err("lost"));
+        assert!(message.contains("connection lost"), "{message}");
     }
 
     fn streamer_with(lost: watch::Receiver<bool>) -> (DxLinkQuoteStreamer, broadcast::Sender<DxLinkFeedEvent>) {

@@ -94,6 +94,25 @@ pub struct SummaryData {
     pub event_time: Option<u64>,
 }
 
+/// One candle (OHLCV bar) of a time-series snapshot
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandleData {
+    /// The candle symbol, e.g. `SPY{=5m}`
+    pub symbol: String,
+    /// Start of the candle, epoch milliseconds
+    pub time: u64,
+    /// Open price (`NaN` when the feed has no trade for the bar)
+    pub open: f64,
+    /// High price
+    pub high: f64,
+    /// Low price
+    pub low: f64,
+    /// Close price
+    pub close: f64,
+    /// Volume (`NaN` when the feed sends none)
+    pub volume: f64,
+}
+
 /// Different types of streaming data
 #[derive(Debug, Clone)]
 pub enum StreamerEventData {

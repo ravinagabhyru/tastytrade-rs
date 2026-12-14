@@ -20,6 +20,10 @@ path = "examples/accounts-status.rs"
 name = "quote-streaming"
 path = "examples/quote-streaming.rs"
 
+[[example]]
+name = "candles"
+path = "examples/candles.rs"
+
 [dependencies]
 derive_builder = "0.20"
 once_cell = "1.21"
@@ -38,7 +42,7 @@ tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 tokio = { version = "1.49", features = ["full"] }
 futures-util = "0.3"
 erased-serde = "0.3"
-dxlink-rs = { git = "https://github.com/ravinagabhyru/dxlink-rs.git", rev = "c6ac46ae724dc5e3a2e512db5aaea81b8f81f5f0" }
+dxlink-rs = { git = "https://github.com/ravinagabhyru/dxlink-rs.git", rev = "77719824124bbe94c620e669c1b28fd2edf4a290" }
 chrono = { version = "0.4", features = ["serde"] }
 serde_with = "3.16"
 tracing = "0.1"

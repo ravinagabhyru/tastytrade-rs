@@ -42,10 +42,11 @@ mod dxlink; // Now that dxlink dependency is available
 mod error;
 mod types;
 
-pub use dxlink::DxLinkQuoteStreamer;
+pub use dxlink::{CandleChannel, DxLinkQuoteStreamer};
 pub use dxlink_rs::feed::FeedContract;
 pub use error::QuoteStreamingError;
 pub use types::{
-    ApiQuoteTokens, ApiQuoteTokensData, DxFeedSymbol, GreeksData, QuoteData, QuoteStreamerTokens,
+    ApiQuoteTokens, ApiQuoteTokensData, CandleData, DxFeedSymbol, GreeksData, QuoteData,
+    QuoteStreamerTokens,
     StreamerEvent, StreamerEventData,
 };
