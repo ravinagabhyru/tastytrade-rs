@@ -42,7 +42,7 @@ tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 tokio = { version = "1.49", features = ["full"] }
 futures-util = "0.3"
 erased-serde = "0.3"
-dxlink-rs = { git = "https://github.com/ravinagabhyru/dxlink-rs.git", rev = "77719824124bbe94c620e669c1b28fd2edf4a290" }
+dxlink-rs = { git = "https://github.com/ravinagabhyru/dxlink-rs.git", rev = "872fbe354b553cd0d8edc83e36193a8f7b810751" }
 chrono = { version = "0.4", features = ["serde"] }
 serde_with = "3.16"
 tracing = "0.1"

@@ -746,6 +746,22 @@ impl CandleChannel {
     }
 }
 
+/// Closes a candle feed that never reached the caller, because the open failed or its
+/// future was dropped after the channel was registered.
+struct CloseFeedUnlessReturned(Option<Feed>);
+
+impl Drop for CloseFeedUnlessReturned {
+    fn drop(&mut self) {
+        let Some(mut feed) = self.0.take() else { return };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            debug!("Candle channel open abandoned; closing its feed");
+            handle.spawn(async move {
+                feed.close().await;
+            });
+        }
+    }
+}
+
 /// Reads Candle events for `symbol` until the snapshot-end flag, then for a short
 /// grace period; returns the bars sorted by time.
 async fn collect_candle_snapshot(
@@ -842,6 +858,7 @@ impl DxLinkQuoteStreamer {
             error!("Failed to create candle feed: {}", e);
             QuoteStreamingError::Streamer(format!("Failed to create candle feed: {}", e)).into()
         })?;
+        let mut unreturned = CloseFeedUnlessReturned(Some(feed.clone()));
 
         // The field list is only sent once the channel is open.
         let opened = tokio::time::timeout(Duration::from_secs(10), async {
@@ -869,6 +886,7 @@ impl DxLinkQuoteStreamer {
         })?;
 
         let receiver = feed.subscribe_to_data_events();
+        unreturned.0 = None;
         debug!("Candle channel opened");
         Ok(CandleChannel {
             feed,
@@ -1247,5 +1265,67 @@ mod tests {
         let (mut streamer, _feed_tx) = streamer_with(lost_rx);
         let waited = tokio::time::timeout(Duration::from_millis(100), streamer.receive_event()).await;
         assert!(waited.is_err(), "a quiet but healthy stream must keep waiting");
+    }
+    /// A server that completes SETUP but never authorizes, so a channel open stays
+    /// pending; it records the CHANNEL_CANCEL messages the client sends.
+    async fn unauthorized_server() -> (String, Arc<std::sync::Mutex<Vec<u64>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let cancelled = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = cancelled.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut write, mut read) =
+                tokio_tungstenite::accept_async(stream).await.unwrap().split();
+            while let Some(Ok(WsMessage::Text(text))) = read.next().await {
+                let value: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                match value["type"].as_str() {
+                    Some("SETUP") => {
+                        let setup = serde_json::json!({"type": "SETUP", "channel": 0,
+                            "version": "0.1-test", "keepaliveTimeout": 60,
+                            "acceptKeepaliveTimeout": 60});
+                        if write.send(WsMessage::Text(setup.to_string().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("CHANNEL_CANCEL") => {
+                        seen.lock().unwrap().push(value["channel"].as_u64().unwrap());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (url, cancelled)
+    }
+
+    #[tokio::test]
+    async fn abandoned_candle_channel_open_closes_its_feed() {
+        let (url, cancelled) = unauthorized_server().await;
+        let (_lost_tx, lost_rx) = watch::channel(false);
+        let (streamer, _feed_tx) = streamer_with(lost_rx);
+        streamer.client.lock().await.connect(url).await.expect("connect");
+        for _ in 0..200 {
+            if streamer.client.lock().await.connection_state().await
+                == DxLinkConnectionState::Connected
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The channel never opens (no authorization); drop the open while it waits.
+        let open = streamer.open_candle_channel();
+        assert!(tokio::time::timeout(Duration::from_millis(200), open).await.is_err());
+
+        for _ in 0..200 {
+            if *cancelled.lock().unwrap() == vec![1] {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the abandoned candle channel was never cancelled: {:?}", cancelled.lock().unwrap());
     }
 }
