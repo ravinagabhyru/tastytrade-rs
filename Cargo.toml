@@ -24,6 +24,10 @@ path = "examples/quote-streaming.rs"
 name = "candles"
 path = "examples/candles.rs"
 
+[[example]]
+name = "market-metrics"
+path = "examples/market-metrics.rs"
+
 [dependencies]
 derive_builder = "0.20"
 once_cell = "1.21"

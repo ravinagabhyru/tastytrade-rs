@@ -214,7 +214,7 @@ impl MarketDataPayload {
     }
 }
 
-fn option_decimal<'de, D>(deserializer: D) -> std::result::Result<Option<Decimal>, D::Error>
+pub(crate) fn option_decimal<'de, D>(deserializer: D) -> std::result::Result<Option<Decimal>, D::Error>
 where
     D: Deserializer<'de>,
 {

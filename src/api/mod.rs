@@ -5,6 +5,7 @@ pub mod base;
 pub mod event;
 pub mod instrument;
 pub mod market_data;
+pub mod market_metrics;
 pub mod oauth2;
 pub mod option_chain;
 pub mod order;
